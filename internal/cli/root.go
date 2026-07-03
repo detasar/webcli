@@ -15,6 +15,7 @@ import (
 
 	"github.com/detasar/webcli/internal/adapters/openai_docs"
 	"github.com/detasar/webcli/internal/core/cache"
+	"github.com/detasar/webcli/internal/core/connector"
 	"github.com/detasar/webcli/internal/core/discovery"
 	"github.com/detasar/webcli/internal/core/export"
 	"github.com/detasar/webcli/internal/core/fetch"
@@ -46,7 +47,7 @@ type errorEnvelope struct {
 }
 
 func Execute(args []string, stdout io.Writer, stderr io.Writer) int {
-	opts := &options{siteID: "openai-docs", format: "table", limit: 20}
+	opts := &options{siteID: "openai-docs", format: "json", limit: 20}
 	registry := site.NewRegistry(openai_docs.New())
 	root := newRootCommand(opts, registry, stdout)
 	root.SetArgs(args)
@@ -59,6 +60,9 @@ func Execute(args []string, stdout io.Writer, stderr io.Writer) int {
 		var app appError
 		if errors.As(err, &app) {
 			status = app.Status
+		} else if mapped, ok := mapKnownError(err); ok {
+			app = mapped
+			status = mapped.Status
 		} else {
 			app = appError{Code: "RUNTIME_ERROR", Message: err.Error(), Status: status}
 		}
@@ -75,7 +79,7 @@ func newRootCommand(opts *options, registry site.Registry, stdout io.Writer) *co
 	}
 	cmd.PersistentFlags().StringVar(&opts.siteID, "site", "openai-docs", "site adapter id")
 	cmd.PersistentFlags().StringVar(&opts.cacheDir, "cache-dir", "", "cache directory override")
-	cmd.PersistentFlags().StringVar(&opts.format, "output", "table", "output format: table, json, or jsonl")
+	cmd.PersistentFlags().StringVar(&opts.format, "output", "json", "output format: json or jsonl")
 	cmd.PersistentFlags().Bool("json", false, "write JSON output")
 	cmd.PersistentFlags().Bool("jsonl", false, "write JSON Lines output")
 	cmd.PersistentFlags().IntVar(&opts.limit, "limit", 20, "result limit")
@@ -94,6 +98,7 @@ func newRootCommand(opts *options, registry site.Registry, stdout io.Writer) *co
 	cmd.AddCommand(
 		newVersionCommand(stdout),
 		newDoctorCommand(opts, registry, stdout),
+		newConnectorCommand(opts, registry, stdout),
 		newSchemaCommand(stdout),
 		newSyncCommand(opts, registry, stdout),
 		newSearchCommand(opts, registry, stdout),
@@ -105,6 +110,21 @@ func newRootCommand(opts *options, registry site.Registry, stdout io.Writer) *co
 		newEvalCommand(opts, registry, stdout),
 	)
 	return cmd
+}
+
+func newConnectorCommand(opts *options, registry site.Registry, stdout io.Writer) *cobra.Command {
+	return &cobra.Command{
+		Use:   "connector",
+		Short: "Print an agent connector manifest",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			adapter, err := registry.Get(opts.siteID)
+			if err != nil {
+				return notFound(err.Error(), nil)
+			}
+			return writeJSON(stdout, connector.Build(adapter))
+		},
+	}
 }
 
 func newVersionCommand(stdout io.Writer) *cobra.Command {
@@ -362,21 +382,19 @@ func liveDocs(ctx context.Context, adapter site.Adapter, docs []site.Document, f
 				return nil, appError{Code: "ROBOTS_UNAVAILABLE", Message: "robots policy unavailable", Details: map[string]any{"url": robotsURL}, Status: 3}
 			}
 			robots := policy.ParseRobots(string(body))
+			discovered := 0
 			for _, sitemapURL := range robots.Sitemaps {
 				sitemapURL = resolveAgainst(robotsURL, sitemapURL)
 				if err := pol.Check(sitemapURL); err != nil {
 					continue
 				}
-				sitemapBody, err := client.Get(ctx, sitemapURL)
-				if err != nil {
-					continue
-				}
-				for _, rawURL := range discovery.ParseSitemap(sitemapBody) {
-					if len(docs) >= maxPages {
+				for _, rawURL := range sitemapPageURLs(ctx, client, pol, robots, sitemapURL, maxPages-discovered) {
+					if discovered >= maxPages {
 						break
 					}
-					if err := pol.Check(rawURL); err == nil {
+					if err := pol.Check(rawURL); err == nil && !hasDoc(docs, rawURL) {
 						docs = append(docs, site.Document{Ref: site.RefFromURL(rawURL), URL: rawURL, Title: site.RefFromURL(rawURL), Kind: site.PageKindUnknown, Site: adapter.Manifest().ID, Namespace: "discovered", ContentType: "text/html", Metadata: map[string]string{}, Source: "sitemap", NextActions: []string{"webcli show --site " + adapter.Manifest().ID + " " + site.RefFromURL(rawURL) + " --json"}})
+						discovered++
 					}
 				}
 			}
@@ -400,6 +418,33 @@ func liveDocs(ctx context.Context, adapter site.Adapter, docs []site.Document, f
 		docs[i] = adapter.Parse(docs[i].URL, string(body))
 	}
 	return docs, nil
+}
+
+func sitemapPageURLs(ctx context.Context, client fetch.Client, pol policy.Policy, robots policy.Robots, sitemapURL string, limit int) []string {
+	if limit <= 0 {
+		return nil
+	}
+	body, err := client.Get(ctx, sitemapURL)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, rawURL := range discovery.ParseSitemap(body) {
+		rawURL = resolveAgainst(sitemapURL, rawURL)
+		if len(out) >= limit {
+			break
+		}
+		if err := pol.Check(rawURL); err != nil || !robotsAllowsURL(robots, rawURL) {
+			continue
+		}
+		if looksLikeSitemap(rawURL) {
+			nested := sitemapPageURLs(ctx, client, pol, robots, rawURL, limit-len(out))
+			out = append(out, nested...)
+			continue
+		}
+		out = append(out, rawURL)
+	}
+	return out
 }
 
 func syncSource(fetchPages bool, discoverSitemaps bool) string {
@@ -461,6 +506,36 @@ func robotsURLFor(rawURL string) string {
 	return parsed.Scheme + "://" + parsed.Host + "/robots.txt"
 }
 
+func robotsAllowsURL(robots policy.Robots, rawURL string) bool {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	path := parsed.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	return robots.Allowed(path)
+}
+
+func hasDoc(docs []site.Document, rawURL string) bool {
+	ref := site.RefFromURL(rawURL)
+	for _, doc := range docs {
+		if doc.Ref == ref || doc.URL == rawURL {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikeSitemap(rawURL string) bool {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	return strings.HasSuffix(strings.ToLower(parsed.Path), ".xml")
+}
+
 func resolveAgainst(baseURL string, rawURL string) string {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
@@ -493,6 +568,21 @@ func writeJSONLine(w io.Writer, value any) error {
 
 func notFound(message string, details map[string]any) appError {
 	return appError{Code: "NOT_FOUND", Message: message, Details: details, Status: 2}
+}
+
+func mapKnownError(err error) (appError, bool) {
+	var policyErr policy.Error
+	if errors.As(err, &policyErr) {
+		return appError{Code: policyErr.Code, Message: policyErr.Message, Status: 3}, true
+	}
+	message := err.Error()
+	if strings.HasPrefix(message, "HTTP_") {
+		return appError{Code: "HTTP_ERROR", Message: message, Status: 1}, true
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return appError{Code: "FETCH_INTERRUPTED", Message: message, Status: 1}, true
+	}
+	return appError{}, false
 }
 
 type evalResponse struct {

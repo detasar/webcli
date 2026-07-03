@@ -54,3 +54,13 @@ func TestCLIUnknownDocumentReturnsJSONError(t *testing.T) {
 		t.Fatalf("code=%d stderr=%s", code, stderr)
 	}
 }
+
+func TestCLIConnector(t *testing.T) {
+	code, stdout, stderr := run("connector", "--site", "openai-docs", "--json")
+	if code != 0 {
+		t.Fatalf("connector code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "CLI is the new MCP") || !strings.Contains(stdout, "agent-connector.schema.json") {
+		t.Fatalf("connector stdout = %s", stdout)
+	}
+}

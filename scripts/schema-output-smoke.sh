@@ -11,4 +11,7 @@ trap 'rm -rf "$tmp"' EXIT
 test -s "$tmp/snapshot.jsonl"
 jq -c . "$tmp/snapshot.jsonl" >/dev/null
 "$tmp/webcli" --cache-dir "$tmp/cache" eval --site openai-docs --queries testdata/eval/openai-docs.jsonl --json | jq -e '.summary.critical_failed == 0' >/dev/null
+"$tmp/webcli" connector --site openai-docs --json | jq -e '.motto == "CLI is the new MCP" and (.commands | length) >= 10' >/dev/null
+"$tmp/webcli" doctor --json | jq -e '.schema_version == "1.0"' >/dev/null
+"$tmp/webcli" schema list --json | jq -e '.schemas[] | select(.name == "agent-connector")' >/dev/null
 echo "schema output smoke passed"

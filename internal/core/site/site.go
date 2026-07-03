@@ -68,6 +68,11 @@ type QueryCase struct {
 	Critical     bool     `json:"critical"`
 }
 
+// Adapter is the only site-specific contract in webcli.
+//
+// A new website integration should keep all host policy, deny rules, parsing,
+// seeds, and eval queries inside its adapter package. The core packages should
+// not learn site-specific URLs or HTML structure.
 type Adapter interface {
 	Manifest() Manifest
 	Seeds() []Seed

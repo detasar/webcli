@@ -6,6 +6,8 @@ The core idea is **CLI is the new MCP**: every command is a stable tool contract
 
 This repository is a generic framework. Site support lives in adapters. The first adapter is a low-risk demo for public OpenAI Developers documentation.
 
+Status: open-source technical preview. The CLI contract, tests, schemas, docs, and demo adapter are in place; see [Limitations](#limitations) before positioning it as a mature multi-site product.
+
 ## Use Cases
 
 - Build local, retrieval-ready indexes from public documentation sites.
@@ -35,6 +37,28 @@ tmp="$(mktemp -d)"
 ./webcli --cache-dir "$tmp" snapshot --site openai-docs --jsonl > docs.jsonl
 ```
 
+The default `sync` is metadata-only and works without crawling live pages.
+
+## Installation
+
+From a local clone:
+
+```bash
+go build -trimpath -o webcli ./cmd/webcli
+```
+
+After the repository is published under the module path, users can install with:
+
+```bash
+go install github.com/detasar/webcli/cmd/webcli@latest
+```
+
+Before announcing a release, run:
+
+```bash
+bash scripts/verify.sh
+```
+
 ## Commands
 
 ```bash
@@ -48,6 +72,7 @@ webcli tree --site openai-docs --json
 webcli eval --site openai-docs --queries testdata/eval/openai-docs.jsonl --json
 webcli doctor --json
 webcli schema list --json
+webcli connector --site openai-docs --json
 ```
 
 ## Architecture
@@ -104,6 +129,24 @@ EvalQueries() []QueryCase
 
 A site manifest declares identity, base URLs, allowed hosts, robots strategy, rate limits, content selectors, deny patterns, duplicate patterns, legal notice, and source attribution.
 
+### Adding a New Site
+
+Create a package under `internal/adapters/<site_id>/`, implement the adapter interface, then register it in `internal/cli/root.go`.
+
+Minimum adapter checklist:
+
+- choose a stable `site id`;
+- define public `base_urls`;
+- allow only required public hosts;
+- deny login, account, settings, API-key, billing, private dashboard, and unsafe paths;
+- add high-value seed URLs;
+- parse title, description, headings, canonical URL, main text, and metadata;
+- add eval queries with expected refs;
+- add sanitized parser and policy tests;
+- run `bash scripts/verify.sh`.
+
+Full guide: [docs/ADAPTERS.md](docs/ADAPTERS.md).
+
 ## Live Fetching
 
 Metadata-only sync is the default:
@@ -134,6 +177,48 @@ Schemas live under `schemas/` and are discoverable through:
 webcli schema list --json
 ```
 
+## How to Use It for Agents
+
+Agents should start by reading the connector manifest:
+
+```bash
+webcli connector --site openai-docs --json
+```
+
+Recommended agent loop:
+
+```text
+connector -> sync -> search -> show/export -> snapshot when ingestion is needed
+```
+
+Example:
+
+```bash
+webcli connector --site openai-docs --json
+webcli sync --site openai-docs --json
+webcli search --site openai-docs "structured outputs" --json
+webcli show --site openai-docs api/docs/guides/structured-outputs --json
+```
+
+Agents should branch on `error.code`, follow `next_actions`, and treat `ref` values as stable handles. They should not scrape private pages, import sessions, bypass denied URLs, or retry policy failures through alternate endpoints.
+
+More detail: [docs/AGENTS.md](docs/AGENTS.md) and [docs/CONNECTOR.md](docs/CONNECTOR.md).
+
+## Agent Connector
+
+`webcli connector` emits a machine-readable manifest for agent runtimes. It includes:
+
+- command argv templates;
+- output schema paths;
+- sync requirements;
+- stdout/stderr rules;
+- exit codes;
+- cache configuration;
+- safety boundaries;
+- first `next_actions`.
+
+This is the concrete expression of **CLI is the new MCP** in this project: agents can use the CLI directly as a tool layer without a long-running server.
+
 ## Safety
 
 `webcli` is for public websites. It does not implement login automation, credential capture, private endpoint discovery, anti-bot bypass, cookie/session import, or private data scraping.
@@ -147,10 +232,41 @@ The framework is designed for responsible public-site access:
 - bounded `--max-pages` crawling;
 - redaction utilities for diagnostics and tests.
 
+## Troubleshooting
+
+Common fixes:
+
+- `NOT_FOUND`: run `webcli sync --site openai-docs --json`.
+- `ROBOTS_UNAVAILABLE`: retry later or use metadata-only sync; live fetching fails closed.
+- `URL_DENIED` or `URL_DISALLOWED`: the adapter policy blocked the path; do not bypass it.
+- `HTTP_ERROR`: update the adapter seed if the public page moved.
+- weak search results: improve seed snippets, parsed text, and eval queries.
+
+Full guide: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+
+## Limitations
+
+Known gaps:
+
+- only one demo adapter ships today;
+- search is deterministic local ranking, not a full BM25/vector hybrid engine;
+- runtime schema validation is not yet wired into every command path;
+- live crawling is intentionally shallow and bounded;
+- release binaries/packages are not published yet;
+- there is no MCP server in the first release.
+
+Resolution paths are documented in [docs/LIMITATIONS.md](docs/LIMITATIONS.md).
+
 ## Development
 
 ```bash
-GO_BIN=/home/emre/.local/go/bin/go bash scripts/verify.sh
+bash scripts/verify.sh
+```
+
+If Go is not on `PATH`, pass it explicitly:
+
+```bash
+GO_BIN=/path/to/go bash scripts/verify.sh
 ```
 
 The verification script runs:
@@ -182,6 +298,7 @@ internal/adapters/openai_docs/    demo adapter
 schemas/                          output schemas
 scripts/                          verification and smoke gates
 testdata/eval/                    search eval suites
+docs/                             adapter, agent, connector, and troubleshooting guides
 ```
 
 ## License
