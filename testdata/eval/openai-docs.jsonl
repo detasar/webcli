@@ -1,0 +1,3 @@
+{"query":"responses api","expected_refs":["api/docs/guides/migrate-to-responses"],"critical":true}
+{"query":"structured outputs","expected_refs":["api/docs/guides/structured-outputs"],"critical":true}
+{"query":"codex mcp","expected_refs":["codex/mcp"],"critical":false}

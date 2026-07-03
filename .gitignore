@@ -1,0 +1,5 @@
+/webcli
+/dist/
+/.cache/
+/.webcli-cache/
+*.test
